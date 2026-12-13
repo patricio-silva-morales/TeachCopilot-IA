@@ -23,10 +23,108 @@ CARPETA_AUDIOS.mkdir(exist_ok=True)
 
 MODELO_WHISPER = "small"
 MODELO_RESPUESTAS = "asistente-docente-rapido"
+# En pruebas con 18 intervenciones ambiguas, qwen2.5:3b acertó 18/18
+# (~3 s) y el modelo de 1.5b, 15/18 (~1.5 s).
+MODELO_CLASIFICADOR = "qwen2.5:3b"
 
-MAX_CONTEXTO_TRANSCRIPCION = 1000
+# Whisper solo conserva los últimos ~223 tokens del initial_prompt.
+# 300 caracteres de contexto (~90 tokens) más la frase base quedan
+# bajo ese límite.
+MAX_CONTEXTO_TRANSCRIPCION = 300
 MAX_CONTEXTO_RESPUESTA = 800
-MAX_INTERVENCION_CLASIFICADOR = 1300
+MAX_INTERVENCION_CLASIFICADOR = 700
+
+# El vocabulario se entrega como hotwords: faster-whisper lo antepone
+# al prompt por separado, de modo que el contexto no lo desplaza.
+VOCABULARIO_WHISPER = (
+    "Python, JavaScript, HTML, CSS, SQL, Django, Flask, Angular, "
+    "Node.js, Visual Studio Code, GitHub, for, while, if, else, "
+    "range, input, print, variable, contador, acumulador, lista, "
+    "función, ciclo, framework, API, base de datos"
+)
+
+PROMPT_BASE_WHISPER = (
+    "Clase de programación en español de Chile. "
+    "¿Cómo funciona un ciclo for? ¿Cuándo conviene usar while? "
+)
+
+# Ollama reemplaza el SYSTEM del Modelfile cuando la petición trae
+# su propio mensaje system, así que estas reglas deben ir aquí.
+REGLAS_IDIOMA = (
+    "Responde exclusivamente en español. "
+    "Nunca respondas en portugués ni mezcles español y portugués. "
+    "Conserva en inglés los términos técnicos de programación, "
+    "como for, while, input, print, range, string y framework. "
+)
+
+
+# ---------------------------------------------------------
+# PROMPT DEL CLASIFICADOR
+# ---------------------------------------------------------
+
+INSTRUCCIONES_CLASIFICADOR = (
+    REGLAS_IDIOMA +
+    "Eres un clasificador de intervenciones transcritas de una clase "
+    "de programación. Decide si un ESTUDIANTE le hace una pregunta o "
+    "le expresa una duda al profesor, de forma directa o indirecta "
+    "(por ejemplo: 'no entiendo...', 'tengo una duda con...', "
+    "'quería saber si...').\n"
+    "NO es pregunta cuando habla el profesor al grupo: se dirige a "
+    "'ustedes' o 'les', da instrucciones, anuncia lo que va a explicar "
+    "o cuenta su propia experiencia. Tampoco lo es una afirmación.\n"
+    "Si es pregunta, reescríbela como una pregunta breve entre ¿ y ?, "
+    "usando solo la información de la intervención. Nunca inventes una "
+    "pregunta sobre otro tema.\n"
+    "Si no es pregunta, el campo pregunta debe ser una cadena vacía.\n"
+    "Responde solo con JSON: "
+    '{"es_pregunta": true|false, "pregunta": "texto", '
+    '"confianza": entero de 0 a 100}'
+)
+
+
+def _ejemplo(intervencion, es_pregunta, pregunta, confianza):
+    return [
+        {
+            "role": "user",
+            "content": (
+                "Tema de la clase: Programación en Python\n"
+                f"Intervención: {intervencion}"
+            )
+        },
+        {
+            "role": "assistant",
+            "content": json.dumps(
+                {
+                    "es_pregunta": es_pregunta,
+                    "pregunta": pregunta,
+                    "confianza": confianza
+                },
+                ensure_ascii=False
+            )
+        }
+    ]
+
+
+# Ejemplos breves (few-shot): ayudan bastante a los modelos pequeños.
+EJEMPLOS_CLASIFICADOR = [
+    *_ejemplo(
+        "No cacho bien cómo se usa el método append en las listas.",
+        True, "¿Cómo se usa el método append en las listas?", 90
+    ),
+    *_ejemplo(
+        "Si no les queda claro el ejemplo, levanten la mano.",
+        False, "", 95
+    ),
+    *_ejemplo(
+        "Quería preguntar si el código de la tarea se sube a GitHub.",
+        True, "¿El código de la tarea se sube a GitHub?", 90
+    ),
+    *_ejemplo(
+        "A mí al principio tampoco me quedaba claro cómo funcionaba "
+        "la recursión.",
+        False, "", 90
+    ),
+]
 
 
 # ---------------------------------------------------------
@@ -80,8 +178,10 @@ def transcribir():
             "error": "El archivo recibido no tiene nombre."
         }), 400
 
-    contexto = request.form.get("contexto", "").strip()
-    contexto = contexto[-MAX_CONTEXTO_TRANSCRIPCION:]
+    contexto = recortar_contexto(
+        request.form.get("contexto", ""),
+        MAX_CONTEXTO_TRANSCRIPCION
+    )
 
     extension = obtener_extension(
         archivo_audio.filename
@@ -115,27 +215,18 @@ def transcribir():
             "condition_on_previous_text": False,
             "no_speech_threshold": 0.5,
             "log_prob_threshold": -1.0,
-            "compression_ratio_threshold": 2.4
+            "compression_ratio_threshold": 2.4,
+            "hotwords": VOCABULARIO_WHISPER
         }
 
-        prompt_base = (
-            "Clase de programación en español de Chile. "
-            "Transcribe literalmente y no traduzcas. "
-            "Utiliza correctamente la puntuación y los signos "
-            "de interrogación. "
-            "Vocabulario frecuente: Python, JavaScript, HTML, CSS, "
-            "SQL, Django, Flask, Angular, Node.js, Visual Studio Code, "
-            "GitHub, for, while, if, else, range, input, print, "
-            "variable, contador, acumulador, lista, función, ciclo, "
-            "framework, API y base de datos. "
-        )
+        # Whisper no sigue instrucciones: el prompt solo condiciona
+        # el estilo (español, puntuación, signos de interrogación).
+        prompt = PROMPT_BASE_WHISPER
 
         if contexto:
-            prompt_base += (
-                f"Continuación del texto anterior: {contexto}"
-            )
+            prompt += contexto
 
-        parametros["initial_prompt"] = prompt_base
+        parametros["initial_prompt"] = prompt
 
         with bloqueo_whisper:
             segmentos, informacion = modelo_whisper.transcribe(
@@ -209,42 +300,23 @@ def detectar_pregunta():
     if not tema:
         tema = "Programación y tecnología"
 
-    texto = texto[-700:]
-
-    instrucciones = (
-        "Analiza una intervención realizada durante una clase. "
-        "Determina si contiene una pregunta real dirigida al profesor. "
-        "También reconoce preguntas indirectas, por ejemplo: "
-        "'No entendí cuándo debo usar while'. "
-        "No clasifiques como pregunta una explicación, afirmación "
-        "o ejemplo que solamente mencione palabras como cómo o por qué. "
-        "Si contiene varias preguntas relacionadas, unifícalas en una "
-        "pregunta clara. "
-        "Corrige puntuación y errores evidentes de transcripción, "
-        "pero no agregues información que no aparezca en el texto. "
-        "Devuelve exclusivamente JSON válido."
-    )
+    texto = texto[-MAX_INTERVENCION_CLASIFICADOR:]
 
     contenido = (
-        f"Tema de la clase: {tema}\n\n"
-        f"Intervención:\n{texto}\n\n"
-        "Devuelve exactamente esta estructura:\n"
-        "{"
-        '"es_pregunta": true o false, '
-        '"pregunta": "pregunta limpia o cadena vacía", '
-        '"confianza": número entero entre 0 y 100'
-        "}"
+        f"Tema de la clase: {tema}\n"
+        f"Intervención: {texto}"
     )
 
     try:
         with bloqueo_clasificacion:
             respuesta = chat(
-                model=MODELO_RESPUESTAS,
+                model=MODELO_CLASIFICADOR,
                 messages=[
                     {
                         "role": "system",
-                        "content": instrucciones
+                        "content": INSTRUCCIONES_CLASIFICADOR
                     },
+                    *EJEMPLOS_CLASIFICADOR,
                     {
                         "role": "user",
                         "content": contenido
@@ -253,8 +325,10 @@ def detectar_pregunta():
                 format="json",
                 options={
                     "temperature": 0,
-                    "num_predict": 45,
-                    "num_ctx": 768
+                    # Con menos tokens el JSON queda truncado cuando
+                    # la pregunta reformulada es larga.
+                    "num_predict": 160,
+                    "num_ctx": 2048
                 },
                 keep_alive="2h"
             )
@@ -321,16 +395,15 @@ def responder_pregunta():
         tema = "Programación y tecnología"
 
     instrucciones = (
-        "Eres un asistente para un profesor. "
-        "Responde exclusivamente en español. "
+        "Eres un asistente para un profesor. " +
+        REGLAS_IDIOMA +
         "Entrega una respuesta directa, clara y concreta. "
         "Utiliza un máximo de 45 palabras. "
         "Adapta la explicación a estudiantes principiantes. "
         "No saludes. "
         "No repitas la pregunta. "
         "No expliques tu razonamiento interno. "
-        "No inventes información. "
-        "Conserva los términos técnicos de programación."
+        "No inventes información."
     )
 
     contenido_usuario = (
@@ -411,6 +484,22 @@ def obtener_texto_respuesta(respuesta) -> str:
         return respuesta.message.content.strip()
     except AttributeError:
         return respuesta["message"]["content"].strip()
+
+
+def recortar_contexto(texto: str, maximo: int) -> str:
+    """Devuelve los últimos `maximo` caracteres sin cortar palabras."""
+    texto = " ".join(texto.split())
+
+    if len(texto) <= maximo:
+        return texto
+
+    recorte = texto[-maximo:]
+    espacio = recorte.find(" ")
+
+    if espacio != -1:
+        recorte = recorte[espacio + 1:]
+
+    return recorte
 
 
 def convertir_entero(valor) -> int:

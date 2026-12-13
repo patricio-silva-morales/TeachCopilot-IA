@@ -2,6 +2,14 @@
     box-sizing: border-box;
 }
 
+/*
+ * Las clases con display propio (por ejemplo .pregunta-acciones)
+ * anularían el atributo hidden sin esta regla.
+ */
+[hidden] {
+    display: none !important;
+}
+
 :root {
     font-family:
         Inter,
@@ -610,12 +618,6 @@ h1 {
     align-items: center;
     gap: 12px;
     flex-wrap: wrap;
-}
-
-.pregunta-acciones {
-    display: flex;
-    align-items: center;
-    gap: 8px;
 }
 
 .boton-eliminar-pregunta {

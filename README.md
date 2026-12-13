@@ -84,6 +84,7 @@ La aplicación muestra en pantalla:
 - Whisper `small` para transcripción.
 - `qwen2.5:1.5b` como modelo base de respuestas.
 - Modelo personalizado de Ollama: `asistente-docente-rapido`.
+- `qwen2.5:3b` para clasificar intervenciones ambiguas (constante `MODELO_CLASIFICADOR` en `app.py`).
 
 ---
 
@@ -229,11 +230,14 @@ Después, abre una terminal nueva y comprueba la instalación:
 ollama --version
 ```
 
-### 2. Descargar el modelo base
+### 2. Descargar los modelos base
 
 ```bash
 ollama pull qwen2.5:1.5b
+ollama pull qwen2.5:3b
 ```
+
+`qwen2.5:1.5b` genera las respuestas y `qwen2.5:3b` clasifica las intervenciones ambiguas.
 
 ### 3. Crear el modelo personalizado
 
@@ -683,7 +687,9 @@ Aumenta la duración del fragmento y conserva la superposición. También puedes
 
 ### La aplicación responde en portugués
 
-Reconstruye el modelo personalizado después de verificar las instrucciones del `Modelfile`:
+Las peticiones de la aplicación envían su propio mensaje `system`, que en Ollama reemplaza al `SYSTEM` del `Modelfile`. Por eso las reglas de idioma están en la constante `REGLAS_IDIOMA` de `app.py`: ajústalas ahí.
+
+El `SYSTEM` del `Modelfile` solo se aplica al usar el modelo directamente con `ollama run`. Si lo modificas, reconstruye el modelo:
 
 ```bash
 ollama create asistente-docente-rapido -f Modelfile
@@ -712,6 +718,7 @@ python -m venv venv
 venv\Scripts\activate
 python -m pip install -r requirements.txt
 ollama pull qwen2.5:1.5b
+ollama pull qwen2.5:3b
 ollama create asistente-docente-rapido -f Modelfile
 python app.py
 ```
