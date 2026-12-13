@@ -146,9 +146,11 @@ print("Modelo Whisper cargado correctamente.")
 # Whisper se usa de una transcripción a la vez.
 bloqueo_whisper = Lock()
 
-# Ollama procesa clasificación y respuestas de una en una.
-bloqueo_clasificacion = Lock()
-bloqueo_respuestas = Lock()
+# Clasificación y respuestas comparten la misma CPU. Con dos bloqueos
+# separados se ejecutaban a la vez y ambas iban más lentas; con uno
+# solo se turnan. Whisper conserva su propio bloqueo para que la
+# transcripción no espere detrás de las respuestas.
+bloqueo_ollama = Lock()
 
 
 # ---------------------------------------------------------
@@ -308,7 +310,7 @@ def detectar_pregunta():
     )
 
     try:
-        with bloqueo_clasificacion:
+        with bloqueo_ollama:
             respuesta = chat(
                 model=MODELO_CLASIFICADOR,
                 messages=[
@@ -416,7 +418,7 @@ def responder_pregunta():
     tiempo_inicio = perf_counter()
 
     try:
-        with bloqueo_respuestas:
+        with bloqueo_ollama:
             respuesta = chat(
                 model=MODELO_RESPUESTAS,
                 messages=[

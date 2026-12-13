@@ -67,7 +67,78 @@ const temaClase = document.getElementById(
 
 
 const SUPERPOSICION_MS = 2000;
-const LONGITUD_BUFFER_DETECCION = 600;
+const LONGITUD_MAXIMA_BUFFER = 900;
+
+/*
+ * Si una intervención sin puntuación final queda en espera,
+ * se analiza igual pasado este tiempo sin texto nuevo.
+ */
+const TIEMPO_MAXIMO_BUFFER_MS = 20000;
+
+/*
+ * Con esta cantidad de fragmentos en espera se avisa que
+ * la transcripción no alcanza a seguir el tiempo real.
+ */
+const LIMITE_FRAGMENTOS_ATRASADOS = 3;
+
+/*
+ * Frases habituales del profesor que tienen forma de pregunta,
+ * pero no son dudas de estudiantes. Se comparan normalizadas
+ * (sin tildes ni signos) contra la oración completa.
+ */
+const FRASES_DEL_PROFESOR = [
+    "se entiende",
+    "se entendio",
+    "queda claro",
+    "quedo claro",
+    "les queda claro",
+    "les quedo claro",
+    "esta claro",
+    "todo claro",
+    "me explico",
+    "me siguen",
+    "alguna duda",
+    "alguna pregunta",
+    "hay dudas",
+    "hay preguntas",
+    "hay alguna duda",
+    "hay alguna pregunta",
+    "tienen dudas",
+    "tienen preguntas",
+    "tienen alguna duda",
+    "tienen alguna pregunta",
+    "alguien tiene dudas",
+    "alguien tiene preguntas",
+    "alguien tiene alguna duda",
+    "alguien tiene alguna pregunta",
+    "todo bien",
+    "vamos bien",
+    "estamos",
+    "estamos bien",
+    "me escuchan",
+    "me escuchan bien",
+    "se escucha",
+    "se escucha bien",
+    "ven mi pantalla",
+    "se ve mi pantalla",
+    "se ve bien",
+    "cierto",
+    "seguimos",
+    "listo"
+];
+
+const PATRON_FRASE_PROFESOR = new RegExp(
+    "^(?:(?:y|ya|ok|bueno|entonces|chiquillos|chicos|" +
+    "profesor|profesora) )*" +
+    `(?:${FRASES_DEL_PROFESOR.join("|")})` +
+    "(?: (?:hasta aqui|hasta ahora|hasta ahi|ahi|o no|cierto))*$"
+);
+
+/*
+ * Palabras con las que el profesor suele dirigirse al grupo.
+ */
+const PATRON_DIRIGIDO_AL_GRUPO =
+    /\b(?:ustedes|alguien|chiquillos|chicos)\b/;
 
 
 let streamCaptura = null;
@@ -96,6 +167,14 @@ let transcripcionCompleta = "";
 let preguntasDetectadas = [];
 
 let bufferDeteccion = "";
+let horaBuffer = "";
+let temporizadorBuffer = null;
+
+/*
+ * Se incrementa con «Limpiar todo». Los análisis que estaban
+ * en curso comparan su sesión y descartan su resultado.
+ */
+let sesion = 0;
 
 
 btnIniciar.addEventListener("click", iniciarCaptura);
@@ -330,6 +409,16 @@ function agregarFragmentoACola(audioBlob) {
     totalPendientes++;
     actualizarContadores();
 
+    if (colaFragmentos.length >= LIMITE_FRAGMENTOS_ATRASADOS) {
+        mostrarMensaje(
+            "La transcripción va atrasada: " +
+            `${colaFragmentos.length} fragmentos en espera. ` +
+            "Prueba fragmentos más largos o un modelo " +
+            "Whisper más pequeño.",
+            "mensaje-error"
+        );
+    }
+
     procesarColaFragmentos();
 }
 
@@ -376,6 +465,14 @@ async function procesarColaFragmentos() {
     }
 
     procesandoCola = false;
+
+    /*
+     * Al detener la captura, el texto retenido ya no tendrá
+     * continuación: se analiza en cuanto termina la cola.
+     */
+    if (!capturaActiva) {
+        vaciarBufferDeteccion();
+    }
 
     if (capturaActiva) {
         cambiarEstado(
@@ -435,6 +532,12 @@ async function enviarAudio(audioBlob, numero) {
 
     if (datos.texto) {
         agregarTranscripcion(datos.texto);
+    } else {
+        /*
+         * Un fragmento sin voz indica que la intervención
+         * anterior terminó: se analiza lo que estaba retenido.
+         */
+        vaciarBufferDeteccion();
     }
 }
 
@@ -514,9 +617,17 @@ function agregarIntervencionACola(texto, hora) {
     if (!intervencionCompleta) {
         /*
          * Todavía no se analiza.
-         * Se conserva hasta recibir el bloque siguiente.
+         * Se conserva hasta recibir el bloque siguiente, un
+         * fragmento en silencio o hasta que pase el tiempo máximo.
          */
-        bufferDeteccion = textoCombinado.slice(-900);
+        if (!bufferDeteccion) {
+            horaBuffer = hora;
+        }
+
+        bufferDeteccion =
+            textoCombinado.slice(-LONGITUD_MAXIMA_BUFFER);
+
+        programarVaciadoBuffer();
 
         actividad.textContent =
             "Esperando continuación de la intervención...";
@@ -527,8 +638,17 @@ function agregarIntervencionACola(texto, hora) {
     /*
      * Ya tenemos una intervención suficientemente completa.
      */
-    bufferDeteccion = "";
+    const horaIntervencion = horaBuffer || hora;
 
+    cancelarVaciadoBuffer();
+    bufferDeteccion = "";
+    horaBuffer = "";
+
+    encolarDeteccion(textoCombinado, horaIntervencion);
+}
+
+
+function encolarDeteccion(texto, hora) {
     const ultimo =
         colaDeteccion[
             colaDeteccion.length - 1
@@ -537,21 +657,55 @@ function agregarIntervencionACola(texto, hora) {
     if (
         ultimo &&
         normalizarTextoComparacion(ultimo.texto) ===
-        normalizarTextoComparacion(textoCombinado)
+        normalizarTextoComparacion(texto)
     ) {
         return;
     }
 
-    if (colaDeteccion.length >= 3) {
-        colaDeteccion.shift();
-    }
-
+    /*
+     * La cola no se recorta: descartar elementos
+     * significaba perder preguntas sin aviso.
+     */
     colaDeteccion.push({
-        texto: textoCombinado,
-        hora
+        texto,
+        hora,
+        sesion
     });
 
     procesarColaDeteccion();
+}
+
+
+function vaciarBufferDeteccion() {
+    cancelarVaciadoBuffer();
+
+    const texto = bufferDeteccion.trim();
+    const hora = horaBuffer || obtenerHoraActual();
+
+    bufferDeteccion = "";
+    horaBuffer = "";
+
+    if (texto) {
+        encolarDeteccion(texto, hora);
+    }
+}
+
+
+function programarVaciadoBuffer() {
+    cancelarVaciadoBuffer();
+
+    temporizadorBuffer = window.setTimeout(
+        vaciarBufferDeteccion,
+        TIEMPO_MAXIMO_BUFFER_MS
+    );
+}
+
+
+function cancelarVaciadoBuffer() {
+    if (temporizadorBuffer !== null) {
+        clearTimeout(temporizadorBuffer);
+        temporizadorBuffer = null;
+    }
 }
 
 function terminaComoOracion(texto) {
@@ -675,7 +829,8 @@ async function procesarColaDeteccion() {
 
             await analizarIntervencion(
                 elemento.texto,
-                elemento.hora
+                elemento.hora,
+                elemento.sesion
             );
         }
     } catch (error) {
@@ -693,7 +848,11 @@ async function procesarColaDeteccion() {
     }
 }
 
-async function analizarIntervencion(texto, hora) {
+async function analizarIntervencion(texto, hora, sesionOrigen) {
+    if (sesionOrigen !== sesion) {
+        return;
+    }
+
     const resultadoReglas =
         evaluarPreguntaConReglas(texto);
 
@@ -749,6 +908,14 @@ async function analizarIntervencion(texto, hora) {
                 datos.error ||
                 "No fue posible clasificar la intervención."
             );
+        }
+
+        /*
+         * Si se usó «Limpiar todo» mientras Ollama respondía,
+         * el resultado pertenece a la sesión anterior.
+         */
+        if (sesionOrigen !== sesion) {
+            return;
         }
 
         if (
@@ -819,6 +986,14 @@ function evaluarPreguntaConReglas(textoOriginal) {
 
         const normalizado =
             normalizarTextoComparacion(texto);
+
+        /*
+         * «¿Se entiende?», «¿Alguna duda?»... las dice el
+         * profesor; no son preguntas que haya que responder.
+         */
+        if (PATRON_FRASE_PROFESOR.test(normalizado)) {
+            continue;
+        }
 
         let puntaje = 0;
 
@@ -914,6 +1089,16 @@ function evaluarPreguntaConReglas(textoOriginal) {
             puntaje += 1;
         }
 
+        /*
+         * Una oración dirigida al grupo («¿Alguien terminó?»,
+         * «¿Ustedes ya instalaron Python?») suele ser del
+         * profesor. Baja del umbral de registro inmediato,
+         * aunque Ollama todavía puede revisarla si es ambigua.
+         */
+        if (PATRON_DIRIGIDO_AL_GRUPO.test(normalizado)) {
+            puntaje -= 3;
+        }
+
         if (puntaje > mejorResultado.puntaje) {
             mejorResultado = {
                 esPregunta: puntaje >= 4,
@@ -971,6 +1156,43 @@ function registrarPregunta(
     const elementos = mostrarPregunta(pregunta);
 
     actualizarContadores();
+
+    encolarRespuesta(pregunta, elementos);
+}
+
+
+/*
+ * Todas las generaciones (automáticas, «Generar nuevamente»
+ * y tras editar) pasan por la cola, una a la vez y sin
+ * duplicados de la misma pregunta.
+ */
+function encolarRespuesta(pregunta, elementos) {
+    if (pregunta.eliminada) {
+        return;
+    }
+
+    const yaEnCola = colaRespuestas.some(
+        (elemento) =>
+            elemento.pregunta.id === pregunta.id
+    );
+
+    /*
+     * Tampoco se repite si ya se está generando para el mismo
+     * texto (sí cuando el texto cambió por una edición).
+     */
+    const yaGenerando =
+        pregunta.estadoRespuesta === "procesando" &&
+        pregunta.textoEnProceso === pregunta.texto;
+
+    if (yaEnCola || yaGenerando) {
+        return;
+    }
+
+    elementos.botonRegenerar.hidden = true;
+    elementos.textoRespuesta.className =
+        "respuesta-texto respuesta-cargando";
+    elementos.textoRespuesta.textContent =
+        "Esperando generación de respuesta...";
 
     colaRespuestas.push({
         pregunta,
@@ -1095,7 +1317,9 @@ function mostrarPregunta(pregunta) {
                 {
                     tarjeta,
                     texto,
-                    accionesPregunta
+                    accionesPregunta,
+                    textoRespuesta,
+                    botonRegenerar
                 }
             );
         }
@@ -1141,7 +1365,7 @@ function mostrarPregunta(pregunta) {
     botonRegenerar.addEventListener(
         "click",
         () => {
-            generarRespuesta(
+            encolarRespuesta(
                 pregunta,
                 {
                     textoRespuesta,
@@ -1193,7 +1417,18 @@ async function generarRespuesta(
         botonRegenerar
     } = elementos;
 
+    /*
+     * Si la pregunta se edita mientras se genera la respuesta,
+     * este resultado queda obsoleto: la edición encola otra.
+     */
+    const textoEnviado = pregunta.texto;
+
+    const sigueVigente = () =>
+        !pregunta.eliminada &&
+        pregunta.texto === textoEnviado;
+
     pregunta.estadoRespuesta = "procesando";
+    pregunta.textoEnProceso = textoEnviado;
 
     textoRespuesta.className =
         "respuesta-texto respuesta-cargando";
@@ -1211,7 +1446,7 @@ async function generarRespuesta(
                     "Content-Type": "application/json"
                 },
                 body: JSON.stringify({
-                    pregunta: pregunta.texto,
+                    pregunta: textoEnviado,
                     tema:
                         temaClase.value.trim() ||
                         "Programación y tecnología",
@@ -1231,7 +1466,7 @@ async function generarRespuesta(
             );
         }
 
-        if (pregunta.eliminada) {
+        if (!sigueVigente()) {
             return;
         }
 
@@ -1246,7 +1481,7 @@ async function generarRespuesta(
     } catch (error) {
         console.error(error);
 
-        if (pregunta.eliminada) {
+        if (!sigueVigente()) {
             return;
         }
 
@@ -1258,7 +1493,7 @@ async function generarRespuesta(
             "No fue posible generar la respuesta.";
 
     } finally {
-        if (!pregunta.eliminada) {
+        if (sigueVigente()) {
             botonRegenerar.hidden = false;
         }
     }
@@ -1271,7 +1506,9 @@ function activarEdicionPregunta(
     const {
         tarjeta,
         texto,
-        accionesPregunta
+        accionesPregunta,
+        textoRespuesta,
+        botonRegenerar
     } = elementos;
 
     /*
@@ -1363,20 +1600,37 @@ function activarEdicionPregunta(
                 return;
             }
 
-            /*
-             * Actualiza el objeto almacenado
-             * en preguntasDetectadas.
-             */
-            pregunta.texto =
+            const textoFinal =
                 formatearPregunta(nuevoTexto);
 
+            if (textoFinal === pregunta.texto) {
+                restaurarVista();
+                return;
+            }
+
+            /*
+             * Actualiza el objeto almacenado en
+             * preguntasDetectadas y descarta la respuesta
+             * anterior, que ya no corresponde.
+             */
+            pregunta.texto = textoFinal;
             pregunta.editada = true;
+            pregunta.respuesta = "";
+            pregunta.estadoRespuesta = "pendiente";
 
             restaurarVista();
 
+            encolarRespuesta(
+                pregunta,
+                {
+                    textoRespuesta,
+                    botonRegenerar
+                }
+            );
+
             mostrarMensaje(
                 "La pregunta fue actualizada. " +
-                "Puedes generar nuevamente la respuesta.",
+                "Se generará una nueva respuesta.",
                 "mensaje-correcto"
             );
         }
@@ -1770,15 +2024,14 @@ function detenerCaptura() {
     informacionCaptura.textContent =
         "La captura está detenida.";
 
-    if (bufferDeteccion.trim()) {
-        colaDeteccion.push({
-            texto: bufferDeteccion.trim(),
-            hora: obtenerHoraActual()
-        });
-
-        bufferDeteccion = "";
-
-        procesarColaDeteccion();
+    /*
+     * El texto retenido no se analiza aquí: los últimos
+     * fragmentos aún se están transcribiendo y pueden
+     * completarlo. Se analiza al vaciarse la cola o, como
+     * máximo, al cumplirse TIEMPO_MAXIMO_BUFFER_MS.
+     */
+    if (!procesandoCola && colaFragmentos.length === 0) {
+        programarVaciadoBuffer();
     }
 
     mostrarMensaje(
@@ -1816,6 +2069,18 @@ function limpiarTodo() {
         return;
     }
 
+    /*
+     * Invalida los análisis y respuestas que sigan en curso
+     * para que no agreguen resultados después de limpiar.
+     */
+    sesion++;
+
+    preguntasDetectadas.forEach((pregunta) => {
+        pregunta.eliminada = true;
+    });
+
+    cancelarVaciadoBuffer();
+
     textoTranscripcion.innerHTML = `
         <div class="contenido-vacio">
             <p>La transcripción aparecerá aquí.</p>
@@ -1834,6 +2099,7 @@ function limpiarTodo() {
     preguntasDetectadas = [];
 
     bufferDeteccion = "";
+    horaBuffer = "";
 
     colaFragmentos = [];
     colaDeteccion = [];
