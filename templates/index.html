@@ -12,7 +12,7 @@
 
     <link
         rel="stylesheet"
-        href="{{ url_for('static', filename='styles.css') }}"
+        href="{{ url_estatica('styles.css') }}"
     >
 </head>
 
@@ -35,6 +35,7 @@
             <div
                 id="estado"
                 class="estado estado-detenido"
+                role="status"
             >
                 Detenido
             </div>
@@ -123,6 +124,8 @@
         <section
             id="mensaje"
             class="mensaje mensaje-informativo"
+            role="status"
+            aria-live="polite"
         >
             Selecciona la fuente de audio y presiona
             «Iniciar captura».
@@ -228,7 +231,7 @@
                 <div
                     id="textoTranscripcion"
                     class="texto-transcripcion"
-                    aria-live="polite"
+                    aria-live="off"
                 >
                     <div class="contenido-vacio">
                         <p>
@@ -265,7 +268,11 @@
     </main>
 
     <script
-        src="{{ url_for('static', filename='app.js') }}"
+        src="{{ url_estatica('texto.js') }}"
+    ></script>
+
+    <script
+        src="{{ url_estatica('app.js') }}"
     ></script>
 </body>
 </html>

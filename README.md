@@ -46,12 +46,15 @@ La aplicación muestra en pantalla:
 - Cola de procesamiento para evitar pérdida de audio.
 - Eliminación de texto repetido entre bloques.
 - Detección de preguntas mediante reglas locales.
+- Filtro de frases habituales del profesor («¿Se entiende?», «¿Alguna duda?»).
 - Clasificación con Ollama para intervenciones ambiguas.
 - Generación automática de respuestas breves.
 - Respuestas adaptadas a estudiantes principiantes.
 - Campo configurable con el tema de la clase.
 - Eliminación de preguntas con confirmación.
-- Edición manual de preguntas detectadas.
+- Edición manual de preguntas detectadas, con nueva respuesta automática.
+- Sesión guardada en el navegador: una recarga no borra la clase.
+- Aviso al abrir la página si Ollama no responde o faltan modelos.
 - Copia de transcripción y preguntas.
 - Descarga de resultados en archivos `.txt`.
 - Procesamiento local sin depender de APIs pagadas.
@@ -85,7 +88,9 @@ La aplicación muestra en pantalla:
 - Whisper `small` para transcripción.
 - `qwen2.5:1.5b` como modelo base de respuestas.
 - Modelo personalizado de Ollama: `asistente-docente-rapido`.
-- `qwen2.5:3b` para clasificar intervenciones ambiguas (constante `MODELO_CLASIFICADOR` en `app.py`).
+- `qwen2.5:3b` para clasificar intervenciones ambiguas.
+
+Los tres modelos se pueden cambiar sin editar el código; ver [Configuración](#configuración).
 
 ---
 
@@ -108,6 +113,7 @@ La aplicación muestra en pantalla:
 │ /api/transcribir                            │
 │ /api/detectar-pregunta                      │
 │ /api/responder                              │
+│ /api/estado                                 │
 └──────────────┬───────────────────────┬──────┘
                │                       │
                ▼                       ▼
@@ -133,9 +139,13 @@ TeachCopilot-IA/
 ├── audios_temporales/
 ├── templates/
 │   └── index.html
-└── static/
-    ├── app.js
-    └── styles.css
+├── static/
+│   ├── texto.js      # funciones puras de texto (probadas en Node)
+│   ├── app.js        # captura, colas e interfaz
+│   └── styles.css
+└── tests/
+    ├── test_app.py   # pruebas del backend
+    └── texto.test.js # pruebas de static/texto.js
 ```
 
 La carpeta `audios_temporales` se utiliza solamente durante el procesamiento. Los fragmentos se eliminan después de ser transcritos.
@@ -160,7 +170,7 @@ Antes de ejecutar la aplicación, debes tener instalado:
 - Ollama.
 - Google Chrome o Microsoft Edge.
 - Git, opcionalmente, para clonar el repositorio.
-- Al menos 8 GB de memoria RAM.
+- Al menos 8 GB de memoria RAM (16 GB recomendados): Whisper y los dos modelos de Ollama ocupan unos 4 GB en conjunto.
 - Espacio disponible para descargar los modelos locales.
 
 El rendimiento dependerá del procesador, memoria y disponibilidad de GPU.
@@ -209,12 +219,12 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-El archivo `requirements.txt` debe contener:
+El archivo `requirements.txt` fija las versiones probadas:
 
 ```txt
-Flask
-faster-whisper
-ollama
+Flask==3.1.3
+faster-whisper==1.2.1
+ollama==0.6.2
 ```
 
 ---
@@ -349,11 +359,37 @@ Abre la aplicación en Chrome o Edge:
 http://127.0.0.1:5000
 ```
 
-Después de realizar cambios en JavaScript o CSS, utiliza una recarga completa:
+Los archivos estáticos llevan la fecha de modificación en la URL, así que después de cambiar JavaScript o CSS basta con recargar la página.
 
-```text
-Ctrl + F5
+---
+
+## Configuración
+
+Los valores principales se leen de variables de entorno. Si no se definen, se usan los indicados:
+
+| Variable | Valor por defecto | Uso |
+|---|---|---|
+| `MODELO_WHISPER` | `small` | Modelo de transcripción (`tiny`, `base`, `small`...) |
+| `MODELO_RESPUESTAS` | `asistente-docente-rapido` | Modelo de Ollama que genera las respuestas |
+| `MODELO_CLASIFICADOR` | `qwen2.5:3b` | Modelo de Ollama que analiza intervenciones ambiguas |
+| `HILOS_WHISPER` | `4` | Hilos de CPU para Whisper |
+| `HILOS_OLLAMA` | `4` | Hilos de CPU para Ollama |
+| `HOST` | `127.0.0.1` | Dirección del servidor |
+| `PUERTO` | `5000` | Puerto del servidor |
+| `DEBUG` | desactivado | `1` activa el modo debug de Flask |
+
+Ejemplo en PowerShell:
+
+```powershell
+$env:MODELO_RESPUESTAS = "qwen2.5:3b"
+python app.py
 ```
+
+Usar `qwen2.5:3b` también para responder ahorra cerca de 1 GB de RAM (un modelo cargado en lugar de dos), a cambio de respuestas unas dos veces más lentas.
+
+Con 8 núcleos, `HILOS_WHISPER` + `HILOS_OLLAMA` no debería superar el número de núcleos físicos: si cada uno usa todos, se frenan mutuamente.
+
+No actives `DEBUG` con un `HOST` distinto de `127.0.0.1`: el depurador de Flask permite ejecutar código en el equipo.
 
 ---
 
@@ -431,9 +467,12 @@ while conviene cuando no conoces de antemano la cantidad de repeticiones y desea
 
 Para un equipo con CPU y sin GPU dedicada:
 
-```python
-MODELO_WHISPER = "small"
-MODELO_RESPUESTAS = "asistente-docente-rapido"
+Los valores por defecto (ver [Configuración](#configuración)):
+
+```text
+MODELO_WHISPER=small
+MODELO_RESPUESTAS=asistente-docente-rapido
+MODELO_CLASIFICADOR=qwen2.5:3b
 ```
 
 Parámetros sugeridos para Whisper:
@@ -479,14 +518,14 @@ Superposición recomendada:
 
 Para equipos con recursos limitados:
 
-```python
-MODELO_WHISPER = "base"
+```powershell
+$env:MODELO_WHISPER = "base"
 ```
 
 Para pruebas rápidas:
 
-```python
-MODELO_WHISPER = "tiny"
+```powershell
+$env:MODELO_WHISPER = "tiny"
 ```
 
 ### Usar respuestas más breves
@@ -539,14 +578,16 @@ Para obtener mejores resultados:
 
 ## Limitaciones actuales
 
-- No distingue automáticamente entre profesor y estudiante.
+- No distingue por la voz entre profesor y estudiante: filtra frases habituales del profesor, pero en modo micrófono pueden colarse otras. Capturar la pestaña de la videoconferencia evita en gran parte el problema, porque el micrófono propio no viaja en ese audio.
 - Las preguntas retóricas pueden generar falsos positivos.
 - Una pregunta puede dividirse entre dos fragmentos.
+- Las respuestas de los modelos pequeños pueden contener imprecisiones técnicas: el docente debe revisarlas.
+- Si el navegador retrasa la grabación (por ejemplo, con la pestaña en segundo plano), la aplicación lo avisa; en ese caso conviene abrirla en una ventana aparte.
 - La calidad depende de la fuente de audio.
 - Whisper y Ollama pueden competir por CPU y memoria.
 - La respuesta no aparece de forma instantánea en equipos modestos.
 - La detección no reemplaza la revisión del docente.
-- No existe persistencia en base de datos.
+- La sesión se guarda solo en el navegador (`localStorage`), no en una base de datos.
 - No hay autenticación.
 - La aplicación está orientada actualmente a ejecución local.
 - La captura de audio de pantalla depende del navegador y del sistema operativo.
@@ -610,13 +651,12 @@ Thumbs.db
 
 ## Posibles mejoras futuras
 
-- Detección de fin de intervención mediante silencio.
 - Transcripción por streaming con WebSocket.
 - Identificación de hablantes.
 - Separación entre voz del docente y estudiantes.
 - Carga de material de clase.
 - Respuestas basadas en documentos del curso.
-- Historial persistente de preguntas.
+- Historial de varias clases.
 - Base de datos local.
 - Exportación a PDF.
 - Resumen de dudas al finalizar la clase.
@@ -697,13 +737,15 @@ ollama create asistente-docente-rapido -f Modelfile
 
 ### Error de JavaScript después de modificar archivos
 
-Abre las herramientas del navegador y revisa la consola.
+Abre las herramientas del navegador (F12) y revisa la consola.
 
-Después realiza una recarga completa:
+### La página muestra una clase anterior
 
-```text
-Ctrl + F5
-```
+La sesión se guarda en el navegador. Usa «Limpiar todo» para empezar de cero.
+
+### Ver el detalle técnico de un error
+
+Por seguridad, las respuestas de error no incluyen detalles internos. El error completo aparece en la terminal donde se ejecuta `python app.py`, o en el navegador si se inicia con `DEBUG=1`.
 
 ---
 
@@ -712,8 +754,8 @@ Ctrl + F5
 Para trabajar en el proyecto:
 
 ```bash
-git clone https://github.com/USUARIO/asistente-docente-ia.git
-cd asistente-docente-ia
+git clone https://github.com/patricio-silva-morales/TeachCopilot-IA.git
+cd TeachCopilot-IA
 python -m venv venv
 venv\Scripts\activate
 python -m pip install -r requirements.txt
@@ -722,6 +764,17 @@ ollama pull qwen2.5:3b
 ollama create asistente-docente-rapido -f Modelfile
 python app.py
 ```
+
+### Pruebas
+
+Las pruebas no necesitan Ollama ni el modelo Whisper:
+
+```bash
+python -m unittest discover -s tests -v
+node --test tests/texto.test.js
+```
+
+La segunda requiere Node.js 18 o superior.
 
 ---
 

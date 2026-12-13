@@ -71,75 +71,32 @@ const LONGITUD_MAXIMA_BUFFER = 900;
 
 /*
  * Si una intervención sin puntuación final queda en espera,
- * se analiza igual pasado este tiempo sin texto nuevo.
+ * se analiza igual pasado este tiempo sin texto nuevo. Nunca
+ * es menor que dos fragmentos: con un valor fijo, un Whisper
+ * atrasado podía partir una pregunta en dos.
  */
-const TIEMPO_MAXIMO_BUFFER_MS = 20000;
+const TIEMPO_MINIMO_BUFFER_MS = 20000;
+
+/*
+ * Si el temporizador de grabación se dispara con más de este
+ * factor de retraso, el navegador lo está limitando (por
+ * ejemplo, por estar la pestaña en segundo plano).
+ */
+const FACTOR_RETRASO_TEMPORIZADOR = 1.5;
+
+const CLAVE_ALMACENAMIENTO = "asistente-docente:sesion";
+const VERSION_ALMACENAMIENTO = 1;
+
+/*
+ * Tasa suficiente para voz: Whisper trabaja a 16 kHz.
+ */
+const BITS_POR_SEGUNDO_AUDIO = 64000;
 
 /*
  * Con esta cantidad de fragmentos en espera se avisa que
  * la transcripción no alcanza a seguir el tiempo real.
  */
 const LIMITE_FRAGMENTOS_ATRASADOS = 3;
-
-/*
- * Frases habituales del profesor que tienen forma de pregunta,
- * pero no son dudas de estudiantes. Se comparan normalizadas
- * (sin tildes ni signos) contra la oración completa.
- */
-const FRASES_DEL_PROFESOR = [
-    "se entiende",
-    "se entendio",
-    "queda claro",
-    "quedo claro",
-    "les queda claro",
-    "les quedo claro",
-    "esta claro",
-    "todo claro",
-    "me explico",
-    "me siguen",
-    "alguna duda",
-    "alguna pregunta",
-    "hay dudas",
-    "hay preguntas",
-    "hay alguna duda",
-    "hay alguna pregunta",
-    "tienen dudas",
-    "tienen preguntas",
-    "tienen alguna duda",
-    "tienen alguna pregunta",
-    "alguien tiene dudas",
-    "alguien tiene preguntas",
-    "alguien tiene alguna duda",
-    "alguien tiene alguna pregunta",
-    "todo bien",
-    "vamos bien",
-    "estamos",
-    "estamos bien",
-    "me escuchan",
-    "me escuchan bien",
-    "se escucha",
-    "se escucha bien",
-    "ven mi pantalla",
-    "se ve mi pantalla",
-    "se ve bien",
-    "cierto",
-    "seguimos",
-    "listo"
-];
-
-const PATRON_FRASE_PROFESOR = new RegExp(
-    "^(?:(?:y|ya|ok|bueno|entonces|chiquillos|chicos|" +
-    "profesor|profesora) )*" +
-    `(?:${FRASES_DEL_PROFESOR.join("|")})` +
-    "(?: (?:hasta aqui|hasta ahora|hasta ahi|ahi|o no|cierto))*$"
-);
-
-/*
- * Palabras con las que el profesor suele dirigirse al grupo.
- */
-const PATRON_DIRIGIDO_AL_GRUPO =
-    /\b(?:ustedes|alguien|chiquillos|chicos)\b/;
-
 
 let streamCaptura = null;
 let capturaActiva = false;
@@ -164,7 +121,10 @@ let primeraTranscripcion = true;
 let primeraPregunta = true;
 
 let transcripcionCompleta = "";
+let fragmentosTranscripcion = [];
 let preguntasDetectadas = [];
+
+let ultimoAvisoClasificador = 0;
 
 let bufferDeteccion = "";
 let horaBuffer = "";
@@ -193,6 +153,26 @@ btnDescargarPreguntas.addEventListener(
     "click",
     descargarPreguntas
 );
+
+/*
+ * La sesión se guarda en localStorage; aun así se avisa antes de
+ * salir si hay audio grabándose o procesándose, porque eso no se
+ * puede recuperar.
+ */
+window.addEventListener("beforeunload", (evento) => {
+    if (
+        capturaActiva ||
+        totalPendientes > 0 ||
+        procesandoDeteccion ||
+        procesandoRespuestas
+    ) {
+        evento.preventDefault();
+        evento.returnValue = "";
+    }
+});
+
+restaurarEstado();
+comprobarServicios();
 
 
 async function iniciarCaptura() {
@@ -287,12 +267,38 @@ function iniciarGrabacionContinua() {
         intervaloMs + SUPERPOSICION_MS
     );
 
+    let ultimoDisparo = performance.now();
+
     intervaloGrabacion = window.setInterval(() => {
-        if (capturaActiva) {
-            crearGrabadorTemporal(
-                intervaloMs + SUPERPOSICION_MS
+        if (!capturaActiva) {
+            return;
+        }
+
+        /*
+         * Si el navegador retrasa el temporizador, quedarían
+         * huecos sin grabar entre fragmentos: se avisa.
+         */
+        const ahora = performance.now();
+        const transcurrido = ahora - ultimoDisparo;
+        ultimoDisparo = ahora;
+
+        if (
+            transcurrido >
+            intervaloMs * FACTOR_RETRASO_TEMPORIZADOR
+        ) {
+            mostrarMensaje(
+                "El navegador retrasó la grabación " +
+                `${Math.round(transcurrido / 1000)} s en lugar de ` +
+                `${Math.round(intervaloMs / 1000)} s; puede ` +
+                "faltar audio. Si la pestaña estaba en segundo " +
+                "plano, prueba en una ventana aparte y visible.",
+                "mensaje-advertencia"
             );
         }
+
+        crearGrabadorTemporal(
+            intervaloMs + SUPERPOSICION_MS
+        );
     }, intervaloMs);
 
     actividad.textContent =
@@ -323,7 +329,7 @@ function crearGrabadorTemporal(duracionMs) {
     const tipoMime = obtenerTipoMime();
 
     const opciones = {
-        audioBitsPerSecond: 192000
+        audioBitsPerSecond: BITS_POR_SEGUNDO_AUDIO
     };
 
     if (tipoMime) {
@@ -415,8 +421,16 @@ function agregarFragmentoACola(audioBlob) {
             `${colaFragmentos.length} fragmentos en espera. ` +
             "Prueba fragmentos más largos o un modelo " +
             "Whisper más pequeño.",
-            "mensaje-error"
+            "mensaje-advertencia"
         );
+    }
+
+    /*
+     * Viene texto que puede continuar la intervención retenida:
+     * el plazo máximo se cuenta desde ahora.
+     */
+    if (bufferDeteccion) {
+        programarVaciadoBuffer();
     }
 
     procesarColaFragmentos();
@@ -553,32 +567,24 @@ function agregarTranscripcion(nuevoTexto) {
         return;
     }
 
-    if (primeraTranscripcion) {
-        textoTranscripcion.innerHTML = "";
-        primeraTranscripcion = false;
-    }
-
     const horaActual = obtenerHoraActual();
 
-    const parrafo = document.createElement("p");
-    parrafo.className = "fragmento";
+    const parrafo = mostrarFragmentoTranscripcion(
+        horaActual,
+        textoSinRepeticion
+    );
 
-    const hora = document.createElement("span");
-    hora.className = "hora";
-    hora.textContent = horaActual;
-
-    const contenido = document.createElement("span");
-    contenido.textContent = textoSinRepeticion;
-
-    parrafo.appendChild(hora);
-    parrafo.appendChild(contenido);
-
-    textoTranscripcion.appendChild(parrafo);
+    fragmentosTranscripcion.push({
+        hora: horaActual,
+        texto: textoSinRepeticion
+    });
 
     transcripcionCompleta = unirTexto(
         transcripcionCompleta,
         textoSinRepeticion
     );
+
+    guardarEstado();
 
     agregarIntervencionACola(
         textoSinRepeticion,
@@ -589,6 +595,31 @@ function agregarTranscripcion(nuevoTexto) {
         behavior: "smooth",
         block: "end"
     });
+}
+
+
+function mostrarFragmentoTranscripcion(horaTexto, texto) {
+    if (primeraTranscripcion) {
+        textoTranscripcion.innerHTML = "";
+        primeraTranscripcion = false;
+    }
+
+    const parrafo = document.createElement("p");
+    parrafo.className = "fragmento";
+
+    const hora = document.createElement("span");
+    hora.className = "hora";
+    hora.textContent = horaTexto;
+
+    const contenido = document.createElement("span");
+    contenido.textContent = texto;
+
+    parrafo.appendChild(hora);
+    parrafo.appendChild(contenido);
+
+    textoTranscripcion.appendChild(parrafo);
+
+    return parrafo;
 }
 
 
@@ -696,7 +727,17 @@ function programarVaciadoBuffer() {
 
     temporizadorBuffer = window.setTimeout(
         vaciarBufferDeteccion,
-        TIEMPO_MAXIMO_BUFFER_MS
+        obtenerTiempoMaximoBuffer()
+    );
+}
+
+
+function obtenerTiempoMaximoBuffer() {
+    const fragmentoMs = Number(duracionFragmento.value) || 0;
+
+    return Math.max(
+        TIEMPO_MINIMO_BUFFER_MS,
+        2 * (fragmentoMs + SUPERPOSICION_MS)
     );
 }
 
@@ -708,113 +749,6 @@ function cancelarVaciadoBuffer() {
     }
 }
 
-function terminaComoOracion(texto) {
-    const textoLimpio = texto.trim();
-
-    if (!textoLimpio) {
-        return false;
-    }
-
-    /*
-     * Si termina con puntuación fuerte,
-     * asumimos que la intervención concluyó.
-     */
-    if (/[.!?]$/.test(textoLimpio)) {
-        return true;
-    }
-
-    /*
-     * Detecta finales que suelen indicar que el audio
-     * quedó cortado entre bloques.
-     */
-    if (pareceTextoCortado(textoLimpio)) {
-        return false;
-    }
-
-    /*
-     * Si no hay puntuación, esperamos un poco más,
-     * salvo que el texto ya sea suficientemente largo.
-     */
-    const cantidadPalabras =
-        textoLimpio.split(/\s+/).length;
-
-    return cantidadPalabras >= 35;
-}
-
-
-function pareceTextoCortado(texto) {
-    const normalizado =
-        normalizarTextoComparacion(texto);
-
-    const palabras = normalizado.split(/\s+/);
-
-    if (palabras.length === 0) {
-        return false;
-    }
-
-    const ultimaPalabra =
-        palabras[palabras.length - 1];
-
-    /*
-     * Conectores o estructuras que normalmente
-     * necesitan una continuación.
-     */
-    const finalesIncompletos = [
-        "y",
-        "o",
-        "pero",
-        "porque",
-        "aunque",
-        "que",
-        "como",
-        "cuando",
-        "donde",
-        "si",
-        "para",
-        "por",
-        "de",
-        "del",
-        "en",
-        "con",
-        "sin",
-        "entre",
-        "usar",
-        "ser",
-        "hacer",
-        "evitar",
-        "producir"
-    ];
-
-    if (finalesIncompletos.includes(ultimaPalabra)) {
-        return true;
-    }
-
-    /*
-     * Detecta una última palabra claramente truncada
-     * por el bloque, por ejemplo "simúlte-".
-     */
-    if (/[-–—]$/.test(texto.trim())) {
-        return true;
-    }
-
-    /*
-     * Una pregunta que termina con una preposición
-     * o verbo incompleto probablemente continúa.
-     */
-    const terminacionesIncompletas = [
-        /\bconviene usar$/i,
-        /\bseria mejor usar$/i,
-        /\bcomo se puede$/i,
-        /\bde que manera$/i,
-        /\ben que casos$/i,
-        /\bcual es la diferencia entre$/i,
-        /\bque pasa si$/i
-    ];
-
-    return terminacionesIncompletas.some(
-        (patron) => patron.test(texto.trim())
-    );
-}
 
 async function procesarColaDeteccion() {
     if (procesandoDeteccion) {
@@ -935,180 +869,24 @@ async function analizarIntervencion(texto, hora, sesionOrigen) {
             "Error clasificando pregunta:",
             error
         );
-    }
-}
-
-function pareceIntervencionAmbigua(texto) {
-    const normalizado =
-        normalizarTextoComparacion(texto);
-
-    const expresionesAmbiguas = [
-        "no entiendo",
-        "no entendi",
-        "no me queda claro",
-        "tengo una duda",
-        "tengo una pregunta",
-        "queria saber",
-        "queria preguntar",
-        "me puede explicar",
-        "puede explicar",
-        "podria explicar",
-        "me gustaria saber",
-        "no se cuando",
-        "no se como",
-        "no se por que"
-    ];
-
-    return expresionesAmbiguas.some(
-        (expresion) =>
-            normalizado.includes(expresion)
-    );
-}
-
-
-function evaluarPreguntaConReglas(textoOriginal) {
-    const candidatos =
-        separarEnOraciones(textoOriginal);
-
-    let mejorResultado = {
-        esPregunta: false,
-        texto: "",
-        puntaje: 0
-    };
-
-    for (const candidato of candidatos) {
-        const texto =
-            limpiarTextoPregunta(candidato);
-
-        if (texto.length < 5) {
-            continue;
-        }
-
-        const normalizado =
-            normalizarTextoComparacion(texto);
 
         /*
-         * «¿Se entiende?», «¿Alguna duda?»... las dice el
-         * profesor; no son preguntas que haya que responder.
+         * Antes el fallo era silencioso y las preguntas indirectas
+         * se perdían sin aviso. Se avisa como máximo una vez por
+         * minuto para no tapar otros mensajes.
          */
-        if (PATRON_FRASE_PROFESOR.test(normalizado)) {
-            continue;
-        }
+        const ahora = Date.now();
 
-        let puntaje = 0;
+        if (ahora - ultimoAvisoClasificador > 60000) {
+            ultimoAvisoClasificador = ahora;
 
-        /*
-         * Si Whisper agregó signos de interrogación,
-         * consideramos que hay una señal fuerte.
-         */
-        if (
-            texto.includes("?") ||
-            texto.includes("¿")
-        ) {
-            puntaje += 6;
-        }
-
-        /*
-         * Inicios frecuentes de una pregunta.
-         */
-        const iniciosInterrogativos = [
-            "que ",
-            "como ",
-            "cuando ",
-            "donde ",
-            "cual ",
-            "cuales ",
-            "quien ",
-            "quienes ",
-            "cuanto ",
-            "cuantos ",
-            "por que ",
-            "para que ",
-            "puedo ",
-            "podemos ",
-            "debo ",
-            "debemos ",
-            "se puede ",
-            "es posible "
-        ];
-
-        if (
-            iniciosInterrogativos.some(
-                (inicio) =>
-                    normalizado.startsWith(inicio)
-            )
-        ) {
-            puntaje += 4;
-        }
-
-        /*
-         * Expresiones frecuentes de alumnos.
-         */
-        const expresiones = [
-            "tengo una duda",
-            "tengo una pregunta",
-            "queria preguntar",
-            "queria saber",
-            "me puede explicar",
-            "puede explicar",
-            "podria explicar",
-            "puede repetir",
-            "podria repetir",
-            "como puedo",
-            "como hago",
-            "como se hace",
-            "como funciona",
-            "que significa",
-            "cual es la diferencia",
-            "que diferencia hay",
-            "por que no",
-            "para que sirve",
-            "que pasa si",
-            "se puede utilizar",
-            "se puede usar",
-            "cual seria",
-            "en que caso"
-        ];
-
-        if (
-            expresiones.some(
-                (expresion) =>
-                    normalizado.includes(expresion)
-            )
-        ) {
-            puntaje += 4;
-        }
-
-        /*
-         * Referencia directa al profesor.
-         */
-        if (
-            normalizado.includes("profesor") ||
-            normalizado.includes("profesora")
-        ) {
-            puntaje += 1;
-        }
-
-        /*
-         * Una oración dirigida al grupo («¿Alguien terminó?»,
-         * «¿Ustedes ya instalaron Python?») suele ser del
-         * profesor. Baja del umbral de registro inmediato,
-         * aunque Ollama todavía puede revisarla si es ambigua.
-         */
-        if (PATRON_DIRIGIDO_AL_GRUPO.test(normalizado)) {
-            puntaje -= 3;
-        }
-
-        if (puntaje > mejorResultado.puntaje) {
-            mejorResultado = {
-                esPregunta: puntaje >= 4,
-                texto: formatearPregunta(texto),
-                puntaje
-            };
+            mostrarMensaje(
+                "No se pudo analizar una posible pregunta indirecta: " +
+                error.message,
+                "mensaje-advertencia"
+            );
         }
     }
-
-    return mejorResultado;
 }
 
 
@@ -1148,7 +926,12 @@ function registrarPregunta(
         confianza,
         respuesta: "",
         estadoRespuesta: "pendiente",
-        eliminada: false
+        eliminada: false,
+        /*
+         * Contexto del momento en que se hizo la pregunta: si la
+         * respuesta espera en la cola, la clase ya habrá avanzado.
+         */
+        contexto: transcripcionCompleta.slice(-800)
     };
 
     preguntasDetectadas.push(pregunta);
@@ -1156,6 +939,7 @@ function registrarPregunta(
     const elementos = mostrarPregunta(pregunta);
 
     actualizarContadores();
+    guardarEstado();
 
     encolarRespuesta(pregunta, elementos);
 }
@@ -1451,6 +1235,7 @@ async function generarRespuesta(
                         temaClase.value.trim() ||
                         "Programación y tecnología",
                     contexto:
+                        pregunta.contexto ??
                         transcripcionCompleta.slice(-800)
                 })
             }
@@ -1477,6 +1262,8 @@ async function generarRespuesta(
             "respuesta-texto";
         textoRespuesta.textContent =
             datos.respuesta;
+
+        guardarEstado();
 
     } catch (error) {
         console.error(error);
@@ -1619,6 +1406,7 @@ function activarEdicionPregunta(
             pregunta.estadoRespuesta = "pendiente";
 
             restaurarVista();
+            guardarEstado();
 
             encolarRespuesta(
                 pregunta,
@@ -1732,6 +1520,7 @@ function eliminarPregunta(preguntaId) {
 
     renumerarPreguntas();
     actualizarContadores();
+    guardarEstado();
 
     if (preguntasDetectadas.length === 0) {
         mostrarEstadoSinPreguntas();
@@ -1779,95 +1568,6 @@ function mostrarEstadoSinPreguntas() {
 }
 
 
-function separarEnOraciones(texto) {
-    return texto
-        .split(/(?<=[.!?])\s+|\n+/)
-        .map((parte) => parte.trim())
-        .filter((parte) => parte.length >= 5);
-}
-
-
-function formatearPregunta(texto) {
-    let resultado = texto
-        .replace(/^[,.;:\s]+/, "")
-        .replace(/[.!;,:\s]+$/, "")
-        .trim();
-
-    if (!resultado) {
-        return "";
-    }
-
-    resultado =
-        resultado.charAt(0).toUpperCase() +
-        resultado.slice(1);
-
-    if (!resultado.startsWith("¿")) {
-        resultado = `¿${resultado}`;
-    }
-
-    if (!resultado.endsWith("?")) {
-        resultado = `${resultado}?`;
-    }
-
-    return resultado;
-}
-
-
-function convertirConfianza(valor) {
-    if (valor >= 85) {
-        return "Alta";
-    }
-
-    if (valor >= 65) {
-        return "Media";
-    }
-
-    return "Baja";
-}
-
-
-function preguntasSonSimilares(
-    textoA,
-    textoB
-) {
-    if (textoA === textoB) {
-        return true;
-    }
-
-    if (
-        textoA.length >= 15 &&
-        textoB.length >= 15 &&
-        (
-            textoA.includes(textoB) ||
-            textoB.includes(textoA)
-        )
-    ) {
-        return true;
-    }
-
-    const palabrasA = new Set(textoA.split(/\s+/));
-    const palabrasB = new Set(textoB.split(/\s+/));
-
-    const coincidencias = [
-        ...palabrasA
-    ].filter(
-        (palabra) =>
-            palabra.length > 3 &&
-            palabrasB.has(palabra)
-    );
-
-    const referencia = Math.min(
-        palabrasA.size,
-        palabrasB.size
-    );
-
-    return (
-        referencia > 0 &&
-        coincidencias.length / referencia >= 0.75
-    );
-}
-
-
 function generarIdPregunta() {
     if (
         window.crypto &&
@@ -1880,103 +1580,6 @@ function generarIdPregunta() {
         `${Date.now()}-` +
         Math.random().toString(16).slice(2)
     );
-}
-
-
-function eliminarSuperposicion(
-    textoAnterior,
-    textoNuevo
-) {
-    const nuevoLimpio = textoNuevo.trim();
-
-    if (!textoAnterior.trim()) {
-        return nuevoLimpio;
-    }
-
-    const anteriores =
-        textoAnterior.trim().split(/\s+/);
-
-    const nuevas =
-        nuevoLimpio.split(/\s+/);
-
-    const maximo = Math.min(
-        30,
-        anteriores.length,
-        nuevas.length
-    );
-
-    for (
-        let cantidad = maximo;
-        cantidad >= 2;
-        cantidad--
-    ) {
-        const finalAnterior = anteriores
-            .slice(-cantidad)
-            .map(normalizarPalabra);
-
-        const inicioNuevo = nuevas
-            .slice(0, cantidad)
-            .map(normalizarPalabra);
-
-        const coincide = finalAnterior.every(
-            (palabra, indice) =>
-                palabra === inicioNuevo[indice]
-        );
-
-        if (coincide) {
-            return nuevas
-                .slice(cantidad)
-                .join(" ")
-                .trim();
-        }
-    }
-
-    return nuevoLimpio;
-}
-
-
-function normalizarPalabra(palabra) {
-    return palabra
-        .toLowerCase()
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/[.,;:¿?¡!()[\]{}"'']/g, "")
-        .trim();
-}
-
-
-function normalizarTextoComparacion(texto) {
-    return texto
-        .toLowerCase()
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/[¿?¡!.,;:()[\]{}"'']/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-}
-
-
-function limpiarTextoPregunta(texto) {
-    return texto
-        .replace(/\s+/g, " ")
-        .replace(/^[.,;:\-\s]+/, "")
-        .trim();
-}
-
-
-function normalizarEspacios(texto) {
-    return texto
-        .replace(/\s+/g, " ")
-        .trim();
-}
-
-
-function unirTexto(anterior, nuevo) {
-    if (!anterior.trim()) {
-        return nuevo.trim();
-    }
-
-    return `${anterior.trim()} ${nuevo.trim()}`;
 }
 
 
@@ -2028,7 +1631,7 @@ function detenerCaptura() {
      * El texto retenido no se analiza aquí: los últimos
      * fragmentos aún se están transcribiendo y pueden
      * completarlo. Se analiza al vaciarse la cola o, como
-     * máximo, al cumplirse TIEMPO_MAXIMO_BUFFER_MS.
+     * máximo, al cumplirse obtenerTiempoMaximoBuffer().
      */
     if (!procesandoCola && colaFragmentos.length === 0) {
         programarVaciadoBuffer();
@@ -2096,6 +1699,7 @@ function limpiarTodo() {
     primeraTranscripcion = true;
 
     transcripcionCompleta = "";
+    fragmentosTranscripcion = [];
     preguntasDetectadas = [];
 
     bufferDeteccion = "";
@@ -2106,6 +1710,7 @@ function limpiarTodo() {
     colaRespuestas = [];
 
     actualizarContadores();
+    borrarEstadoGuardado();
 
     mostrarMensaje(
         "La información fue eliminada.",
@@ -2123,14 +1728,30 @@ async function copiarTranscripcion() {
         return;
     }
 
-    await navigator.clipboard.writeText(
-        transcripcionCompleta
+    await copiarAlPortapapeles(
+        transcripcionCompleta,
+        "Transcripción copiada."
     );
+}
 
-    mostrarMensaje(
-        "Transcripción copiada.",
-        "mensaje-correcto"
-    );
+
+/*
+ * El portapapeles puede fallar (permiso denegado, página sin foco).
+ */
+async function copiarAlPortapapeles(texto, mensajeCorrecto) {
+    try {
+        await navigator.clipboard.writeText(texto);
+
+        mostrarMensaje(mensajeCorrecto, "mensaje-correcto");
+    } catch (error) {
+        console.error(error);
+
+        mostrarMensaje(
+            "No fue posible copiar al portapapeles. " +
+            "Usa el botón de descarga.",
+            "mensaje-error"
+        );
+    }
 }
 
 
@@ -2145,11 +1766,9 @@ async function copiarPreguntas() {
         return;
     }
 
-    await navigator.clipboard.writeText(texto);
-
-    mostrarMensaje(
-        "Preguntas copiadas.",
-        "mensaje-correcto"
+    await copiarAlPortapapeles(
+        texto,
+        "Preguntas copiadas."
     );
 }
 
@@ -2304,5 +1923,199 @@ function mostrarMensaje(texto, clase) {
 
 
 function limpiarMensajeError() {
-    mensaje.classList.remove("mensaje-error");
+    mensaje.classList.remove(
+        "mensaje-error",
+        "mensaje-advertencia"
+    );
+}
+
+// ---------------------------------------------------------
+// PERSISTENCIA DE LA SESIÓN
+// ---------------------------------------------------------
+/*
+ * La transcripción y las preguntas se guardan en localStorage para
+ * que una recarga o un cierre accidental no borre la clase.
+ */
+
+function guardarEstado() {
+    const datos = {
+        version: VERSION_ALMACENAMIENTO,
+        guardado: Date.now(),
+        tema: temaClase.value,
+        fragmentos: fragmentosTranscripcion,
+        preguntas: preguntasDetectadas.map((pregunta) => ({
+            id: pregunta.id,
+            texto: pregunta.texto,
+            hora: pregunta.hora,
+            confianza: pregunta.confianza,
+            respuesta: pregunta.respuesta,
+            editada: Boolean(pregunta.editada),
+            contexto: pregunta.contexto || ""
+        }))
+    };
+
+    try {
+        localStorage.setItem(
+            CLAVE_ALMACENAMIENTO,
+            JSON.stringify(datos)
+        );
+    } catch (error) {
+        /*
+         * Cuota llena o almacenamiento bloqueado: la aplicación
+         * sigue funcionando, solo sin respaldo.
+         */
+        console.warn("No fue posible guardar la sesión:", error);
+    }
+}
+
+
+function borrarEstadoGuardado() {
+    try {
+        localStorage.removeItem(CLAVE_ALMACENAMIENTO);
+    } catch (error) {
+        console.warn("No fue posible borrar la sesión:", error);
+    }
+}
+
+
+function restaurarEstado() {
+    let datos;
+
+    try {
+        datos = JSON.parse(
+            localStorage.getItem(CLAVE_ALMACENAMIENTO) || "null"
+        );
+    } catch (error) {
+        console.warn("Sesión guardada ilegible:", error);
+        borrarEstadoGuardado();
+        return;
+    }
+
+    if (
+        !datos ||
+        datos.version !== VERSION_ALMACENAMIENTO
+    ) {
+        return;
+    }
+
+    const fragmentos = Array.isArray(datos.fragmentos)
+        ? datos.fragmentos
+        : [];
+
+    const preguntas = Array.isArray(datos.preguntas)
+        ? datos.preguntas
+        : [];
+
+    if (fragmentos.length === 0 && preguntas.length === 0) {
+        return;
+    }
+
+    if (typeof datos.tema === "string" && datos.tema) {
+        temaClase.value = datos.tema;
+    }
+
+    fragmentos.forEach((fragmento) => {
+        const texto = String(fragmento.texto || "");
+        const hora = String(fragmento.hora || "");
+
+        if (!texto) {
+            return;
+        }
+
+        mostrarFragmentoTranscripcion(hora, texto);
+        fragmentosTranscripcion.push({ hora, texto });
+        transcripcionCompleta = unirTexto(
+            transcripcionCompleta,
+            texto
+        );
+    });
+
+    preguntas.forEach((guardada) => {
+        const texto = String(guardada.texto || "");
+
+        if (!texto) {
+            return;
+        }
+
+        const respuesta = String(guardada.respuesta || "");
+
+        const pregunta = {
+            id: String(guardada.id || generarIdPregunta()),
+            numero: preguntasDetectadas.length + 1,
+            texto,
+            hora: String(guardada.hora || ""),
+            confianza: String(guardada.confianza || ""),
+            respuesta,
+            estadoRespuesta: respuesta ? "completada" : "pendiente",
+            editada: Boolean(guardada.editada),
+            eliminada: false,
+            contexto: String(guardada.contexto || "")
+        };
+
+        preguntasDetectadas.push(pregunta);
+
+        const { textoRespuesta, botonRegenerar } =
+            mostrarPregunta(pregunta);
+
+        /*
+         * Las respuestas que quedaron pendientes no se generan
+         * solas al recargar: el docente decide si las pide.
+         */
+        textoRespuesta.className = respuesta
+            ? "respuesta-texto"
+            : "respuesta-texto respuesta-error";
+        textoRespuesta.textContent = respuesta ||
+            "La respuesta no alcanzó a generarse.";
+        botonRegenerar.hidden = false;
+    });
+
+    actualizarContadores();
+
+    const fecha = new Intl.DateTimeFormat("es-CL", {
+        dateStyle: "short",
+        timeStyle: "short"
+    }).format(new Date(datos.guardado || Date.now()));
+
+    mostrarMensaje(
+        `Se restauró la sesión guardada el ${fecha} ` +
+        `(${preguntasDetectadas.length} preguntas). ` +
+        "Usa «Limpiar todo» para empezar de cero.",
+        "mensaje-informativo"
+    );
+}
+
+
+// ---------------------------------------------------------
+// COMPROBACIÓN DE SERVICIOS
+// ---------------------------------------------------------
+
+async function comprobarServicios() {
+    try {
+        const respuesta = await fetch("/api/estado");
+        const datos = await respuesta.json();
+
+        if (!datos.ollama) {
+            mostrarMensaje(
+                "Ollama no responde: se transcribirá la clase, " +
+                "pero no se podrán analizar preguntas ni generar " +
+                "respuestas. Inícialo con «ollama serve».",
+                "mensaje-advertencia"
+            );
+            return;
+        }
+
+        if (datos.modelos_faltantes.length > 0) {
+            mostrarMensaje(
+                "Faltan modelos de Ollama: " +
+                datos.modelos_faltantes.join(", ") +
+                ". Revisa la sección de instalación del README.",
+                "mensaje-advertencia"
+            );
+        }
+    } catch (error) {
+        console.error(
+            "No fue posible comprobar los servicios:",
+            error
+        );
+    }
 }

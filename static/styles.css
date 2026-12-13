@@ -12,7 +12,6 @@
 
 :root {
     font-family:
-        Inter,
         system-ui,
         -apple-system,
         BlinkMacSystemFont,
@@ -226,6 +225,12 @@ h1 {
     background: #fef2f2;
 }
 
+.mensaje-advertencia {
+    border-left-color: #d97706;
+    color: #92400e;
+    background: #fffbeb;
+}
+
 .resumen {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -256,12 +261,6 @@ h1 {
 
 .tarjeta-preguntas strong {
     color: var(--color-indigo-oscuro);
-}
-
-.resumen-etiqueta {
-    color: var(--color-gris-texto);
-    font-size: 0.88rem;
-    font-weight: var(--peso-semibold);
 }
 
 .columnas {
